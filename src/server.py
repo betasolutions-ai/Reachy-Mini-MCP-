@@ -871,8 +871,17 @@ def _do_play_move(move_name: str, library: str = "emotions") -> str:
 def main():
     """Run the MCP server."""
     import atexit
+    import sys
     atexit.register(cleanup_robot)
-    mcp.run()
+
+    # Support HTTP transport for Claude Desktop Connectors UI
+    # Usage: python src/server.py --http [port]
+    if "--http" in sys.argv:
+        idx = sys.argv.index("--http")
+        port = int(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else 8080
+        mcp.run(transport="sse", host="127.0.0.1", port=port)
+    else:
+        mcp.run()
 
 
 if __name__ == "__main__":
