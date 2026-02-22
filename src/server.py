@@ -7,14 +7,16 @@ Architecture:
   MCP Tool Call → Daemon HTTP API → Robot
   MCP Tool Call → SDK (speak/listen/snap only) → Daemon → Robot
 
-7 tools (Miller's Law):
-  - speak(text, listen_after)  Voice + gesture + optionally hear response
-  - listen(duration)           STT via Deepgram Nova-2
-  - snap()                     Camera capture (base64 JPEG)
-  - show(emotion, move)        Express emotion or play recorded move
-  - look(roll, pitch, yaw, z)  Head positioning
-  - rest(mode)                 neutral / sleep / wake
-  - discover(library)          Find available recorded moves
+Tools:
+  - speak(text, listen_after)    Voice + gesture + optionally hear response
+  - listen(duration)             STT via Deepgram Nova-2
+  - snap()                       Camera capture (base64 JPEG)
+  - look_at_image(x, y)          Point head at pixel coordinates in camera frame
+  - show(emotion, move)          Express emotion or play recorded emotion move
+  - look(roll, pitch, yaw, z)    Head positioning
+  - rest(mode)                   neutral / sleep / wake
+  - discover(library)            List available recorded moves (emotions or dances)
+  - dance(name)                  Play a dance from the dances library
 """
 
 import math
@@ -33,14 +35,17 @@ mcp = FastMCP(
     Use these tools for robot control:
     - show() for 12 built-in emotions (curious, joy, thinking, etc.)
     - show(move=...) for 81 recorded emotions from Pollen (fear1, rage1, serenity1, etc.)
-    - discover() to see available recorded moves
+    - discover("emotions") to list emotion moves; discover("dances") to list dance moves
+    - dance(name) to play a dance from Pollen's dance library (chicken_peck, groovy_sway_and_roll, etc.)
     - look() for precise head positioning
+    - look_at_image(x, y) to point the head toward pixel coordinates from a snap() image
     - speak() to vocalize with [move:X] markers for choreography
     - listen() to hear and transcribe speech
     - snap() to capture camera images
     - rest() for neutral pose, sleep, or wake
 
     Prefer show() for common emotions, show(move=...) for nuanced expressions.
+    Workflow for visual attention: snap() → identify target pixel (x, y) → look_at_image(x, y).
     """
 )
 
@@ -204,7 +209,7 @@ def get_robot():
                 "Run: uv pip install git+https://github.com/pollen-robotics/reachy_mini.git@develop#egg=reachy-mini[mujoco]"
             )
 
-        backend = os.environ.get("REACHY_MEDIA_BACKEND", "no_media")
+        backend = os.environ.get("REACHY_MEDIA_BACKEND", "default")
         timeout = int(os.environ.get("REACHY_CONNECT_TIMEOUT", "15"))
 
         def _connect():
@@ -740,10 +745,18 @@ def snap() -> str:
     Returns:
         Base64-encoded image data (JPEG)
     """
+    import time
+
     robot = get_robot()
 
     try:
-        frame = robot.media.get_frame()
+        # Retry up to 10 times — camera hardware may need a moment after init
+        frame = None
+        for _ in range(10):
+            frame = robot.media.get_frame()
+            if frame is not None:
+                break
+            time.sleep(0.1)
 
         if frame is not None:
             import cv2
@@ -751,12 +764,65 @@ def snap() -> str:
             encoded = base64.b64encode(buffer).decode('utf-8')
             return f"data:image/jpeg;base64,{encoded}"
         else:
-            return "No frame captured"
+            return "No frame captured. Ensure REACHY_MEDIA_BACKEND=default and camera is connected."
 
     except ImportError:
         return "OpenCV not available for image encoding"
     except Exception as e:
         return f"Vision failed: {e}"
+
+
+@mcp.tool()
+def look_at_image(x: int, y: int, frame_width: int = 640, frame_height: int = 480) -> str:
+    """
+    Point Reachy's head toward pixel coordinates from the camera image.
+
+    Use snap() first to capture the current view and identify the target
+    pixel coordinates (e.g. centre of a face, object, etc.).
+
+    The conversion uses Reachy Mini's approximate camera field-of-view
+    (60° horizontal, 45° vertical). Positive yaw = right, positive pitch = up.
+
+    Args:
+        x: Horizontal pixel (0 = left edge, frame_width = right edge)
+        y: Vertical pixel (0 = top edge, frame_height = bottom edge)
+        frame_width: Camera frame width in pixels (default 640)
+        frame_height: Camera frame height in pixels (default 480)
+
+    Returns:
+        Confirmation of head movement with computed angles
+    """
+    # Reachy Mini approximate camera FOV
+    H_FOV = 60.0  # degrees horizontal
+    V_FOV = 45.0  # degrees vertical
+
+    # Offset from image centre (pixels)
+    dx = x - frame_width / 2
+    dy = y - frame_height / 2
+
+    # Map to head angles
+    # Positive yaw  → head turns right  → target is to the right
+    # Positive pitch → head tilts up    → target is above centre
+    # (pixel y increases downward, so negate dy for pitch)
+    yaw = (dx / frame_width) * H_FOV
+    pitch = -(dy / frame_height) * V_FOV
+
+    # Clamp to safe ranges
+    yaw = max(-90.0, min(90.0, yaw))
+    pitch = max(-30.0, min(30.0, pitch))
+
+    try:
+        _daemon_goto(
+            head_deg={"roll": 0.0, "pitch": pitch, "yaw": yaw},
+            duration=0.8,
+            method="minjerk",
+        )
+        return (
+            f"Looking at pixel ({x}, {y}) in {frame_width}x{frame_height} frame: "
+            f"yaw={yaw:.1f}°, pitch={pitch:.1f}°"
+        )
+    except Exception as e:
+        return f"look_at_image failed: {e}"
 
 
 @mcp.tool()
@@ -877,6 +943,26 @@ def _do_play_move(move_name: str, library: str = "emotions") -> str:
         return f"Cannot connect to daemon at {DAEMON_URL}. Is it running?"
     except Exception as e:
         return f"Failed to play move: {e}"
+
+
+@mcp.tool()
+def dance(name: str) -> str:
+    """
+    Play a dance move from Pollen's dance library.
+
+    Use discover("dances") to list all available move names first.
+
+    Known dances include (non-exhaustive):
+        chicken_peck, groovy_sway_and_roll, dizzy_spin, dance1, dance2, dance3,
+        and others from the pollen-robotics/reachy-mini-dances-library dataset.
+
+    Args:
+        name: Dance move name (use discover("dances") to see all options)
+
+    Returns:
+        Confirmation of dance playback
+    """
+    return _do_play_move(name, library="dances")
 
 
 # ==============================================================================
