@@ -139,6 +139,7 @@ def get_robot():
     Uses lazy initialization - connects on first tool call.
     Uses no_media backend for headless simulation compatibility.
     """
+    import concurrent.futures
     global _robot_instance
     if _robot_instance is None:
         try:
@@ -147,14 +148,30 @@ def get_robot():
             # Use 'default_no_video' for audio only (simulator compatible)
             # Use 'no_media' for headless (no audio or camera)
             backend = os.environ.get("REACHY_MEDIA_BACKEND", "default_no_video")
-            _robot_instance = ReachyMini(media_backend=backend)
-            _robot_instance.__enter__()
+            timeout = int(os.environ.get("REACHY_CONNECT_TIMEOUT", "15"))
+
+            def _connect():
+                r = ReachyMini(media_backend=backend)
+                r.__enter__()
+                return r
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(_connect)
+                try:
+                    _robot_instance = future.result(timeout=timeout)
+                except concurrent.futures.TimeoutError:
+                    raise RuntimeError(
+                        f"Connection timed out after {timeout}s. "
+                        "Is the Reachy daemon running? Check it's started before using tools."
+                    )
         except ImportError:
             raise RuntimeError(
                 "reachy-mini SDK not found in this Python environment. "
                 "Start the server with: poetry run python src/server.py\n"
                 "Or install directly: pip install git+https://github.com/pollen-robotics/reachy_mini.git@develop#egg=reachy-mini[mujoco]"
             )
+        except RuntimeError:
+            raise
         except Exception as e:
             raise RuntimeError(
                 f"Could not connect to Reachy Mini. Is the daemon running? Error: {e}"
