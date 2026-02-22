@@ -4,7 +4,8 @@ Reachy Mini MCP Server
 MCP tools for controlling Pollen Robotics Reachy Mini robot.
 
 Architecture:
-  MCP Tool Call → SDK → Daemon → Robot/Simulator
+  MCP Tool Call → Daemon HTTP API → Robot
+  MCP Tool Call → SDK (speak/listen/snap only) → Daemon → Robot
 
 7 tools (Miller's Law):
   - speak(text, listen_after)  Voice + gesture + optionally hear response
@@ -21,7 +22,6 @@ import base64
 import os
 from typing import Optional, Literal
 
-import numpy as np
 from fastmcp import FastMCP
 
 # Initialize MCP server
@@ -128,101 +128,117 @@ EXPRESSIONS = {
 
 
 # ==============================================================================
-# CONNECTION MANAGEMENT
+# DAEMON HTTP API
+# ==============================================================================
+
+DAEMON_URL = os.environ.get("REACHY_DAEMON_URL", "http://localhost:8000/api")
+
+# Map internal method names to daemon interpolation mode strings
+_INTERP = {
+    "minjerk": "minjerk",
+    "ease_in_out": "ease",
+    "ease": "ease",
+    "cartoon": "cartoon",
+    "linear": "linear",
+}
+
+
+def _daemon_goto(head_deg: dict = None, antennas_deg: list = None,
+                 duration: float = 1.0, method: str = "minjerk") -> None:
+    """
+    POST /api/move/goto — move head and/or antennas.
+
+    head_deg: dict with roll/pitch/yaw in degrees (z ignored, always 0)
+    antennas_deg: [left, right] in degrees
+    """
+    import httpx
+
+    body: dict = {
+        "duration": duration,
+        "interpolation": _INTERP.get(method, "minjerk"),
+    }
+
+    if head_deg is not None:
+        body["head_pose"] = {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "roll":  math.radians(head_deg.get("roll", 0.0)),
+            "pitch": math.radians(head_deg.get("pitch", 0.0)),
+            "yaw":   math.radians(head_deg.get("yaw", 0.0)),
+        }
+
+    if antennas_deg is not None:
+        body["antennas"] = [math.radians(a) for a in antennas_deg]
+
+    try:
+        response = httpx.post(f"{DAEMON_URL}/move/goto", json=body, timeout=10.0)
+        response.raise_for_status()
+    except httpx.ConnectError:
+        raise RuntimeError(
+            f"Cannot connect to daemon at {DAEMON_URL}. Is it running?"
+        )
+
+
+# ==============================================================================
+# SDK CONNECTION (speak / listen / snap only)
 # ==============================================================================
 
 _robot_instance = None
 
+
 def get_robot():
     """
-    Get or create robot connection.
-    Uses lazy initialization - connects on first tool call.
-    Uses no_media backend for headless simulation compatibility.
+    Get or create SDK robot connection (used only for media: speak/listen/snap).
+    Motor tools (show/look/rest) use the daemon HTTP API instead.
     """
     import concurrent.futures
     global _robot_instance
     if _robot_instance is None:
+        # Separate the SDK import check from init errors
         try:
             from reachy_mini import ReachyMini
-            # Use 'default' for full media (audio + camera) - requires real hardware
-            # Use 'default_no_video' for audio only (simulator compatible)
-            # Use 'no_media' for headless (no audio or camera)
-            backend = os.environ.get("REACHY_MEDIA_BACKEND", "default_no_video")
-            timeout = int(os.environ.get("REACHY_CONNECT_TIMEOUT", "15"))
+        except ImportError:
+            raise RuntimeError(
+                "reachy-mini SDK not found. "
+                "Run: uv pip install git+https://github.com/pollen-robotics/reachy_mini.git@develop#egg=reachy-mini[mujoco]"
+            )
 
-            def _connect():
-                r = ReachyMini(media_backend=backend)
-                r.__enter__()
-                return r
+        backend = os.environ.get("REACHY_MEDIA_BACKEND", "no_media")
+        timeout = int(os.environ.get("REACHY_CONNECT_TIMEOUT", "15"))
 
+        def _connect():
+            r = ReachyMini(media_backend=backend)
+            r.__enter__()
+            return r
+
+        try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
                 future = executor.submit(_connect)
                 try:
                     _robot_instance = future.result(timeout=timeout)
                 except concurrent.futures.TimeoutError:
                     raise RuntimeError(
-                        f"Connection timed out after {timeout}s. "
-                        "Is the Reachy daemon running? Check it's started before using tools."
+                        f"SDK connection timed out after {timeout}s. "
+                        "Check REACHY_MEDIA_BACKEND and that the daemon is running."
                     )
-        except ImportError:
-            raise RuntimeError(
-                "reachy-mini SDK not found in this Python environment. "
-                "Start the server with: poetry run python src/server.py\n"
-                "Or install directly: pip install git+https://github.com/pollen-robotics/reachy_mini.git@develop#egg=reachy-mini[mujoco]"
-            )
         except RuntimeError:
             raise
         except Exception as e:
-            raise RuntimeError(
-                f"Could not connect to Reachy Mini. Is the daemon running? Error: {e}"
-            )
+            raise RuntimeError(f"SDK connection failed: {e}")
+
     return _robot_instance
 
 
 def cleanup_robot():
-    """Clean up robot connection on shutdown."""
+    """Clean up SDK robot connection on shutdown."""
     global _robot_instance
     if _robot_instance is not None:
         try:
             _robot_instance.__exit__(None, None, None)
         except Exception:
-            pass  # Best effort cleanup on shutdown
+            pass
         _robot_instance = None
-
-
-# ==============================================================================
-# HELPER FUNCTIONS
-# ==============================================================================
-
-
-def create_head_pose_array(z: float = 0, roll: float = 0, pitch: float = 0, yaw: float = 0):
-    """
-    Create head pose transformation matrix.
-
-    Args:
-        z: Vertical position offset
-        roll: Tilt left/right in degrees (positive = right ear toward shoulder)
-        pitch: Nod up/down in degrees (positive = looking up)
-        yaw: Turn left/right in degrees (positive = looking right)
-
-    Returns:
-        4x4 numpy transformation matrix
-    """
-    from reachy_mini.utils import create_head_pose
-    return create_head_pose(z=z, roll=roll, pitch=pitch, yaw=yaw, degrees=True)
-
-
-def get_interpolation_method(method: str):
-    """Get interpolation enum from string."""
-    from reachy_mini.utils.interpolation import InterpolationTechnique
-
-    methods = {
-        "linear": InterpolationTechnique.LINEAR,
-        "minjerk": InterpolationTechnique.MIN_JERK,
-        "ease_in_out": InterpolationTechnique.EASE_IN_OUT,
-        "cartoon": InterpolationTechnique.CARTOON,
-    }
-    return methods.get(method, InterpolationTechnique.MIN_JERK)
 
 
 # ==============================================================================
@@ -230,34 +246,19 @@ def get_interpolation_method(method: str):
 # ==============================================================================
 
 def _do_express(emotion: str) -> str:
-    """Internal helper - execute an emotion expression."""
+    """Internal helper - execute an emotion via daemon HTTP API."""
     if emotion not in EXPRESSIONS:
         return f"Unknown emotion: {emotion}. Available: {list(EXPRESSIONS.keys())}"
 
     expr = EXPRESSIONS[emotion]
-    robot = get_robot()
-
     try:
-        head = expr["head"]
-        antennas = expr["antennas"]
-
-        # Convert antenna degrees to radians
-        antenna_radians = [math.radians(a) for a in antennas]
-
-        robot.goto_target(
-            head=create_head_pose_array(
-                z=head["z"],
-                roll=head["roll"],
-                pitch=head["pitch"],
-                yaw=head["yaw"]
-            ),
-            antennas=antenna_radians,
+        _daemon_goto(
+            head_deg=expr["head"],
+            antennas_deg=expr["antennas"],
             duration=expr["duration"],
-            method=get_interpolation_method(expr["method"])
+            method=expr["method"],
         )
-
         return f"Expressed: {emotion}"
-
     except Exception as e:
         return f"Expression failed: {e}"
 
@@ -337,18 +338,15 @@ def look(
     roll = max(-45, min(45, roll))
     pitch = max(-30, min(30, pitch))
     yaw = max(-90, min(90, yaw))
-    z = max(-20, min(20, z))
     duration = max(0.1, min(5.0, duration))
 
-    robot = get_robot()
-
     try:
-        robot.goto_target(
-            head=create_head_pose_array(z=z, roll=roll, pitch=pitch, yaw=yaw),
+        _daemon_goto(
+            head_deg={"roll": roll, "pitch": pitch, "yaw": yaw},
             duration=duration,
-            method=get_interpolation_method("minjerk")
+            method="minjerk",
         )
-        return f"Head positioned: roll={roll}°, pitch={pitch}°, yaw={yaw}°, z={z}"
+        return f"Head positioned: roll={roll}°, pitch={pitch}°, yaw={yaw}°"
 
     except Exception as e:
         return f"Movement failed: {e}"
@@ -775,13 +773,13 @@ def rest(mode: Literal["neutral", "sleep", "wake"] = "neutral") -> str:
     Returns:
         Confirmation
     """
-    robot = get_robot()
+    import httpx
     try:
         if mode == "sleep":
-            robot.goto_sleep()
+            httpx.post(f"{DAEMON_URL}/move/play/goto_sleep", timeout=10.0).raise_for_status()
             return "Robot sleeping"
         elif mode == "wake":
-            robot.wake_up()
+            httpx.post(f"{DAEMON_URL}/move/play/wake_up", timeout=10.0).raise_for_status()
             return "Robot awakened"
         else:  # neutral
             return _do_express("neutral")
@@ -792,8 +790,6 @@ def rest(mode: Literal["neutral", "sleep", "wake"] = "neutral") -> str:
 # ==============================================================================
 # RECORDED MOVES (Pollen's emotion/dance libraries)
 # ==============================================================================
-
-DAEMON_URL = os.environ.get("REACHY_DAEMON_URL", "http://localhost:8321/api")
 
 
 def _wait_for_moves_complete(timeout: float = 30.0, poll_interval: float = 0.1) -> bool:
@@ -854,7 +850,7 @@ def discover(library: Literal["emotions", "dances"] = "emotions") -> str:
         moves = response.json()
         return f"Available {library} ({len(moves)}): {', '.join(sorted(moves))}"
     except httpx.ConnectError:
-        return "Cannot connect to daemon. Is it running on localhost:8321?"
+        return f"Cannot connect to daemon at {DAEMON_URL}. Is it running?"
     except Exception as e:
         return f"Failed to list moves: {e}"
 
@@ -878,7 +874,7 @@ def _do_play_move(move_name: str, library: str = "emotions") -> str:
         result = response.json()
         return f"Playing: {move_name} (uuid: {result.get('uuid', 'unknown')})"
     except httpx.ConnectError:
-        return "Cannot connect to daemon. Is it running on localhost:8321?"
+        return f"Cannot connect to daemon at {DAEMON_URL}. Is it running?"
     except Exception as e:
         return f"Failed to play move: {e}"
 
