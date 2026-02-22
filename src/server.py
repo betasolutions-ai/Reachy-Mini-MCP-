@@ -151,7 +151,9 @@ def get_robot():
             _robot_instance.__enter__()
         except ImportError:
             raise RuntimeError(
-                "reachy-mini SDK not installed. Run: pip install reachy-mini[mujoco]"
+                "reachy-mini SDK not found in this Python environment. "
+                "Start the server with: poetry run python src/server.py\n"
+                "Or install directly: pip install git+https://github.com/pollen-robotics/reachy_mini.git@develop#egg=reachy-mini[mujoco]"
             )
         except Exception as e:
             raise RuntimeError(

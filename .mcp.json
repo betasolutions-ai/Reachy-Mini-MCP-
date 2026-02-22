@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "reachy-mini": {
+      "command": "poetry",
+      "args": ["-C", ".", "run", "python", "src/server.py"],
+      "env": {
+        "DEEPGRAM_API_KEY": "",
+        "REACHY_MEDIA_BACKEND": "default_no_video"
+      }
+    }
+  }
+}
